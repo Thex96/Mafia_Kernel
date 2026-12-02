@@ -42,6 +42,26 @@ The following capabilities have been implemented and tested:
 
 These capabilities are foundational. They do not imply comprehensive hardware support or production readiness.
 
+## Minimum Tested Memory
+
+The current Mafia implementation has successfully completed its full kernel test suite with 4 MB of configured RAM in QEMU.
+
+At this configuration:
+
+- Mafia boots through the Limine bootloader.
+- Physical and virtual memory management tests pass.
+- Process management and address-space isolation tests pass.
+- Scheduling and preemption tests pass.
+- Ring 3 execution, system calls, and fault-isolation tests pass.
+- ATA storage and FAT16 filesystem tests pass.
+- User-process filesystem integration tests pass.
+
+4 MB is the lowest successfully tested RAM configuration for the current kernel and its complete test workload.
+
+This is a tested configuration, not a proven universal minimum for every machine or bootloader. At 2 MB, Limine failed while allocating memory to load the kernel executable, before Mafia's entry point was reached.
+
+This requirement applies to Mafia's current kernel implementation. Operating systems using Mafia may require additional memory for their own services, applications, and user interfaces.
+
 ## Current Limitations
 
 The current implementation does not provide:
@@ -79,15 +99,17 @@ Mafia can be built independently of any operating system project.
 
 ### Requirements
 
-- x86_64-elf-gcc
+- `x86_64-elf-gcc`
 - NASM
 - GNU Make
-- x86_64-elf-readelf
-- file
+- `x86_64-elf-readelf`
+- `file`
 
 ### Build Commands
 
-```
+Run these commands from the Mafia repository root:
+
+```bash
 make
 make check
 make clean
@@ -95,7 +117,7 @@ make clean
 
 The standalone build produces:
 
-```
+```text
 build/mafia.elf
 ```
 
