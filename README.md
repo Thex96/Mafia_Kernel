@@ -1,23 +1,25 @@
 # Mafia Kernel
 
-Mafia is an independent x86-64 kernel developed as part of Project Chaoyue. It is designed to serve as the kernel foundation for NobleDuck and other operating system projects.
+Mafia is an independent x86-64 kernel designed to serve as the foundation for operating systems. It is currently used by NobleDuck and is intended to remain reusable by other operating system projects.
 
-Mafia does not use public version numbers. Its development is independent of NobleDuck.
+Mafia is a kernel, not a complete operating system. It does not use public version numbers.
 
 ## What Can You Build With Mafia?
 
 Mafia currently provides the foundations for developing text-based operating systems and running isolated user-mode applications.
 
-With its current capabilities, developers can experiment with building:
+Developers can use its existing capabilities to build:
 
-- Text-based operating systems.
-- Command-line environments and shells.
-- User-mode ELF64 applications.
+- Text-based operating system environments.
+- Custom command-line shells and user-space applications.
+- Systems that execute ELF64 user-mode programs.
 - Operating systems with isolated processes.
 - Systems with kernel and user-space memory separation.
 - Systems with FAT16-based file storage.
 
-Mafia does not currently support building a graphical desktop environment.
+These are development possibilities enabled by the kernel. Mafia does not include a complete shell, application suite, or finished operating system.
+
+Mafia does not currently support graphical desktop development.
 
 ## Current Capabilities
 
@@ -51,7 +53,7 @@ The current implementation does not provide:
 - Networking.
 - USB device support.
 - Audio support.
-- A complete graphical application environment.
+- A complete user-space application environment.
 
 Framebuffer support currently provides text rendering, not a complete graphics subsystem.
 
@@ -73,23 +75,7 @@ These are development goals, not currently available features.
 
 ## Standalone Build
 
-Mafia can be built independently of NobleDuck.
-
-From the Project Chaoyue workspace root:
-
-```bash
-make -C Mafia
-make -C Mafia check
-make -C Mafia clean
-```
-
-The standalone build produces:
-
-```text
-Mafia/build/mafia.elf
-```
-
-It does not create an operating system ISO or depend on NobleDuck's packaging process.
+Mafia can be built independently of any operating system project.
 
 ### Requirements
 
@@ -99,29 +85,23 @@ It does not create an operating system ISO or depend on NobleDuck's packaging pr
 - x86_64-elf-readelf
 - file
 
-## NobleDuck Integration
+### Build Commands
 
-NobleDuck is a separate operating system project that uses Mafia as its kernel.
-
-The integrated development build is currently managed from the Project Chaoyue workspace root:
-
-```bash
+```
 make
 make check
-make iso
-make run
 make clean
 ```
 
-This integration build packages Mafia with the NobleDuck boot configuration and Limine bootloader to produce a test ISO.
+The standalone build produces:
 
-The current ISO is a kernel development and testing image, not a completed NobleDuck operating system.
+```
+build/mafia.elf
+```
 
-## Project Structure
+The output is a kernel ELF executable. The standalone build does not create a bootable ISO or include a complete operating system.
 
-Mafia is maintained independently so that other operating systems can use it without depending on NobleDuck.
-
-The kernel's boot-information interface is designed to separate generic kernel functionality from bootloader-specific information.
+A bootloader and an operating system integration layer are required to turn the kernel into a bootable OS image.
 
 ## Development Status
 

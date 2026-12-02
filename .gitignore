@@ -1,0 +1,9 @@
+# Build output
+/build/
+
+# Compiled files
+*.o
+*.d
+
+# Static analysis output
+*.plist
