@@ -5,7 +5,7 @@
 
 #define PMM_PAGE_SIZE 4096ULL
 
-/* Initialise once, after boot_info_init(). Returns 1 on success. */
+/* Initialise once, after the boot adapter has published boot information. Returns 1 on success. */
 int pmm_init(void);
 
 /* Returns a physical page address, or 0 if no page is available. */
@@ -22,7 +22,7 @@ int pmm_free_page(uint64_t physical_address);
  */
 void *pmm_phys_to_virt(uint64_t physical_address);
 
-/* Total pages in Limine USABLE regions, including PMM bitmap metadata pages. */
+/* Total pages in BOOT_MEMORY_USABLE regions, including PMM bitmap metadata pages. */
 uint64_t pmm_get_total_pages(void);
 
 /* Pages currently available for allocation (excludes PMM bitmap metadata). */

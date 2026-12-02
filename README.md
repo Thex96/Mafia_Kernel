@@ -1,145 +1,128 @@
 # Mafia Kernel
 
-Mafia is an x86-64 kernel developed as the foundation for the NobleDuck operating system.
+Mafia is an independent x86-64 kernel developed as part of Project Chaoyue. It is designed to serve as the kernel foundation for NobleDuck and other operating system projects.
 
-It is maintained as an independent kernel project within Project Chaoyue.
+Mafia does not use public version numbers. Its development is independent of NobleDuck.
 
-## Current Version
+## What Can You Build With Mafia?
 
-0.1.0
+Mafia currently provides the foundations for developing text-based operating systems and running isolated user-mode applications.
 
-Status: Foundational kernel prototype completed.
+With its current capabilities, developers can experiment with building:
 
-## Architecture
+- Text-based operating systems.
+- Command-line environments and shells.
+- User-mode ELF64 applications.
+- Operating systems with isolated processes.
+- Systems with kernel and user-space memory separation.
+- Systems with FAT16-based file storage.
 
-- Architecture: x86-64
-- Kernel type: Higher-half kernel
-- Kernel virtual base: `0xffffffff80000000`
-- Bootloader: Limine
-- Limine base revision: 5
-- Language: C
-- Assembly: NASM
+Mafia does not currently support building a graphical desktop environment.
 
-## Implemented Features
+## Current Capabilities
 
-### Memory Management
+The following capabilities have been implemented and tested:
 
-- Physical Memory Manager (PMM)
-- Virtual Memory Manager (VMM)
-- Kernel heap allocator
+- Limine boot protocol adapter and boot-information interface.
+- Physical and virtual memory management.
+- Independent address spaces and kernel heap.
+- CPU descriptor tables and interrupt handling.
+- Timer support and preemptive task scheduling.
+- Kernel and user-mode execution.
+- ELF64 executable loading.
+- Process management and system calls.
+- User-process fault isolation and deferred cleanup.
+- Serial output and basic PS/2 keyboard input.
+- ATA PIO storage and block-device abstraction.
+- Virtual filesystem with FAT16 file and directory operations.
+- Framebuffer-based text console with scrolling.
+- Kernel panic and exception diagnostics.
 
-### CPU and Interrupt Management
+These capabilities are foundational. They do not imply comprehensive hardware support or production readiness.
 
-- Global Descriptor Table (GDT)
-- Task State Segment (TSS)
-- Interrupt Descriptor Table (IDT)
-- CPU exception handling
-- Programmable Interrupt Controller (PIC)
-- Advanced Programmable Interrupt Controller (APIC)
-- Programmable Interval Timer (PIT)
+## Current Limitations
 
-### Multitasking
+The current implementation does not provide:
 
-- Task and thread management
-- Scheduler
-- Context switching
-- Preemptive scheduling
+- Graphical user interface infrastructure.
+- Window management or desktop compositing.
+- Mouse input support.
+- GPU drivers or hardware acceleration.
+- Networking.
+- USB device support.
+- Audio support.
+- A complete graphical application environment.
 
-### User Mode and System Calls
+Framebuffer support currently provides text rendering, not a complete graphics subsystem.
 
-- Ring 3 execution
-- System call interface
-- Safe return from user mode to kernel mode
+## Future Development
 
-### Drivers
+Potential areas of future development include:
 
-- Serial driver
-- PS/2 keyboard driver
-- ATA PIO driver
+- Graphics and display management.
+- Mouse and advanced input support.
+- Window management infrastructure.
+- Networking and network drivers.
+- USB device support.
+- Audio support.
+- Additional filesystem implementations.
+- Expanded hardware and driver support.
+- Advanced process and memory management.
 
-### Filesystem
+These are development goals, not currently available features.
 
-- Virtual Filesystem (VFS)
-- FAT16 support
-- File creation, writing, and reading
+## Standalone Build
 
-## Tested Functionality
+Mafia can be built independently of NobleDuck.
 
-The following functionality has been tested in QEMU:
+From the Project Chaoyue workspace root:
 
-- Physical memory allocation and stress testing
-- Virtual memory mapping and translation
-- Kernel heap allocation and integrity
-- GDT and TSS initialization
-- IDT initialization and interrupt handling
-- APIC and PIC initialization
-- PIT timer and scheduler operation
-- Keyboard driver initialization
-- Ring 3 execution and system calls
-- ATA PIO sector write/read integrity
-- FAT16 filesystem mounting and file read/write integrity
+```bash
+make -C Mafia
+make -C Mafia check
+make -C Mafia clean
+```
 
-These tests establish a working foundational kernel prototype. They do not imply that all hardware, edge cases, or production workloads are supported.
+The standalone build produces:
 
-## Build Environment
+```text
+Mafia/build/mafia.elf
+```
 
-The current development environment uses:
+It does not create an operating system ISO or depend on NobleDuck's packaging process.
 
-- WSL2 with Ubuntu
+### Requirements
+
 - x86_64-elf-gcc
 - NASM
 - GNU Make
-- Limine
-- QEMU
+- x86_64-elf-readelf
+- file
 
-## Building
+## NobleDuck Integration
 
-Run these commands from the Project Chaoyue root directory.
+NobleDuck is a separate operating system project that uses Mafia as its kernel.
 
-Build:
+The integrated development build is currently managed from the Project Chaoyue workspace root:
 
 ```bash
 make
-```
-
-Inspect the ELF:
-
-```bash
 make check
-```
-
-Build the bootable test ISO:
-
-```bash
 make iso
-```
-
-Run in QEMU:
-
-```bash
 make run
-```
-
-Clean generated files:
-
-```bash
 make clean
 ```
 
-## Project Scope
+This integration build packages Mafia with the NobleDuck boot configuration and Limine bootloader to produce a test ISO.
 
-Mafia is currently a foundational kernel prototype.
+The current ISO is a kernel development and testing image, not a completed NobleDuck operating system.
 
-It does not yet provide a complete user-facing operating system environment, a finished shell, a complete application ecosystem, or comprehensive hardware support.
+## Project Structure
 
-NobleDuck is the operating system project intended to build upon Mafia.
+Mafia is maintained independently so that other operating systems can use it without depending on NobleDuck.
 
-## Versioning
+The kernel's boot-information interface is designed to separate generic kernel functionality from bootloader-specific information.
 
-Mafia follows its own independent version history.
+## Development Status
 
-Kernel releases are maintained separately from NobleDuck releases. A Mafia version update does not automatically require a NobleDuck version update.
-
-## License
-
-License information will be established before the first public release.
+Mafia is an actively developed kernel project. Its capabilities, hardware support, and interfaces will expand as development progresses.

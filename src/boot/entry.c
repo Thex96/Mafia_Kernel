@@ -2,7 +2,9 @@
 #include <stddef.h>
 #include <limine.h>
 #include <serial.h>
+#include <console.h>
 #include <boot_info.h>
+#include <limine_adapter.h>
 #include <pmm.h>
 #include <vmm.h>
 #include <kheap.h>
@@ -17,6 +19,7 @@
 #include <syscall.h>
 #include <ata.h>
 #include <vfs.h>
+#include <process.h>
 
 #define LIMINE_MEMMAP_MAX_ENTRIES 1024
 #define PAGE_SIZE 4096ULL
@@ -668,6 +671,664 @@ static int test_vmm(void)
     return 1;
 }
 
+static int test_vmm_address_spaces(void)
+{
+    const uint64_t user_virtual = 0x0000000000400000ULL;
+    const uint64_t expected = 0x4153504143455445ULL;
+    vmm_address_space_t user_space = {0};
+    vmm_address_space_t kernel_space = {0};
+    uint64_t physical = pmm_alloc_page();
+    uint64_t translated = 0;
+    int result = 0;
+
+    serial_write("\nVirtual address-space isolation tests\n");
+    if (physical == 0 || !vmm_address_space_create(&user_space))
+        goto cleanup;
+
+    kernel_space.root_physical = vmm_get_kernel_root_physical();
+    if (!vmm_map_page_in(&user_space, user_virtual, physical,
+                         VMM_FLAG_PRESENT | VMM_FLAG_WRITABLE |
+                         VMM_FLAG_USER | VMM_FLAG_NO_EXECUTE))
+        goto cleanup;
+
+    if (!vmm_translate_in(&user_space, user_virtual, &translated) ||
+        translated != physical)
+        goto cleanup;
+
+    if (!vmm_address_space_switch(&user_space))
+        goto cleanup;
+
+    *(volatile uint64_t *)(uintptr_t)user_virtual = expected;
+
+    if (!vmm_address_space_switch(&kernel_space))
+        kernel_halt();
+
+    {
+        volatile uint64_t *direct =
+            (volatile uint64_t *)pmm_phys_to_virt(physical);
+        if (direct == NULL || *direct != expected)
+            goto cleanup;
+    }
+
+    if (!vmm_unmap_page_in(&user_space, user_virtual))
+        goto cleanup;
+
+    if (!pmm_free_page(physical))
+        goto cleanup;
+    physical = 0;
+
+    if (!vmm_address_space_destroy(&user_space))
+        goto cleanup;
+
+    result = 1;
+
+cleanup:
+    /* Never leave the CPU executing with the temporary user page tables. */
+    if (vmm_get_root_physical() == user_space.root_physical &&
+        user_space.root_physical != 0) {
+        kernel_space.root_physical = vmm_get_kernel_root_physical();
+        if (!vmm_address_space_switch(&kernel_space))
+            kernel_halt();
+    }
+
+    if (user_space.root_physical != 0) {
+        uint64_t old_physical;
+        if (vmm_translate_in(&user_space, user_virtual, &old_physical)) {
+            (void)vmm_unmap_page_in(&user_space, user_virtual);
+            if (physical == 0)
+                physical = old_physical & ~(VMM_PAGE_SIZE - 1);
+        }
+        if (physical != 0)
+            (void)pmm_free_page(physical);
+        (void)vmm_address_space_destroy(&user_space);
+    } else if (physical != 0) {
+        (void)pmm_free_page(physical);
+    }
+
+    if (result)
+        serial_write("Independent address-space creation, mapping, switching, and teardown PASSED.\n");
+    else
+        serial_write("FAIL: Independent address-space test failed.\n");
+    return result;
+}
+
+typedef struct __attribute__((packed)) {
+    uint8_t ident[16];
+    uint16_t type;
+    uint16_t machine;
+    uint32_t version;
+    uint64_t entry;
+    uint64_t phoff;
+    uint64_t shoff;
+    uint32_t flags;
+    uint16_t ehsize;
+    uint16_t phentsize;
+    uint16_t phnum;
+    uint16_t shentsize;
+    uint16_t shnum;
+    uint16_t shstrndx;
+} test_elf64_header_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t type;
+    uint32_t flags;
+    uint64_t offset;
+    uint64_t vaddr;
+    uint64_t paddr;
+    uint64_t filesz;
+    uint64_t memsz;
+    uint64_t align;
+} test_elf64_program_header_t;
+
+static int test_elf_process_lifecycle(void)
+{
+    static uint8_t image[0x1004];
+    static const uint8_t payload[4] = {0x90, 0x90, 0x90, 0xc3};
+    const uint64_t expected_entry = 0x0000000000400000ULL;
+    test_elf64_header_t *header = (test_elf64_header_t *)(void *)image;
+    test_elf64_program_header_t *program =
+        (test_elf64_program_header_t *)(void *)(image + sizeof(*header));
+    process_t process = {0};
+    uint64_t free_before = pmm_get_free_pages();
+    uint64_t physical, root;
+    const uint8_t *loaded;
+    int ok = 0;
+
+    serial_write("\nELF64 loader and process lifecycle tests\n");
+
+    for (size_t i = 0; i < sizeof(image); ++i) image[i] = 0;
+    header->ident[0] = 0x7f;
+    header->ident[1] = 'E';
+    header->ident[2] = 'L';
+    header->ident[3] = 'F';
+    header->ident[4] = 2;
+    header->ident[5] = 1;
+    header->ident[6] = 1;
+    header->type = 2;       /* ET_EXEC */
+    header->machine = 62;    /* EM_X86_64 */
+    header->version = 1;
+    header->entry = expected_entry;
+    header->phoff = sizeof(*header);
+    header->ehsize = sizeof(*header);
+    header->phentsize = sizeof(*program);
+    header->phnum = 1;
+
+    program->type = 1;       /* PT_LOAD */
+    program->flags = 5;      /* PF_R | PF_X */
+    program->offset = 0x1000;
+    program->vaddr = expected_entry;
+    program->filesz = sizeof(payload);
+    program->memsz = VMM_PAGE_SIZE;
+    program->align = VMM_PAGE_SIZE;
+    for (size_t i = 0; i < sizeof(payload); ++i)
+        image[0x1000 + i] = payload[i];
+
+    if (!process_create_elf(&process, image, sizeof(image)))
+        goto cleanup;
+    if (process.state != PROCESS_READY || process.entry_point != expected_entry ||
+        process.user_stack_pointer != process.stack_top - sizeof(uint64_t))
+        goto cleanup;
+
+    if (!vmm_translate_in(&process.address_space, expected_entry, &physical))
+        goto cleanup;
+    loaded = (const uint8_t *)pmm_phys_to_virt(physical & ~(VMM_PAGE_SIZE - 1));
+    if (loaded == NULL)
+        goto cleanup;
+    for (size_t i = 0; i < sizeof(payload); ++i)
+        if (loaded[i] != payload[i]) goto cleanup;
+
+    /* The page immediately below the user stack is an unmapped guard page. */
+    if (vmm_translate_in(&process.address_space,
+                         process.stack_bottom - VMM_PAGE_SIZE, &physical))
+        goto cleanup;
+
+    /* A second create must not overwrite or leak the live process address space. */
+    root = process.address_space.root_physical;
+    if (process_create_elf(&process, image, sizeof(image)) ||
+        process.address_space.root_physical != root)
+        goto cleanup;
+
+    if (!process_destroy(&process) ||
+        process.address_space.root_physical != 0 ||
+        pmm_get_free_pages() != free_before)
+        goto cleanup;
+
+    /* Unsupported dynamic-linker metadata must fail without leaking pages. */
+    program->type = 3; /* PT_INTERP */
+    if (process_create_elf(&process, image, sizeof(image)) ||
+        process.address_space.root_physical != 0 ||
+        pmm_get_free_pages() != free_before)
+        goto cleanup;
+
+    /* An image must not occupy the reserved stack or its guard page. */
+    program->type = 1; /* PT_LOAD */
+    program->vaddr = 0x00007fffffef7000ULL; /* stack guard page */
+    header->entry = program->vaddr;
+    if (process_create_elf(&process, image, sizeof(image)) ||
+        process.address_space.root_physical != 0 ||
+        pmm_get_free_pages() != free_before)
+        goto cleanup;
+
+    /* Malformed ELF metadata must be rejected without allocating/leaking pages. */
+    program->vaddr = expected_entry;
+    header->entry = expected_entry;
+    header->phnum = 129;
+    if (process_create_elf(&process, image, sizeof(image)) ||
+        process.address_space.root_physical != 0 ||
+        pmm_get_free_pages() != free_before)
+        goto cleanup;
+    header->phnum = 1;
+
+    program->filesz = VMM_PAGE_SIZE + 1;
+    program->memsz = VMM_PAGE_SIZE;
+    if (process_create_elf(&process, image, sizeof(image)) ||
+        process.address_space.root_physical != 0 ||
+        pmm_get_free_pages() != free_before)
+        goto cleanup;
+    program->filesz = sizeof(payload);
+
+    program->flags = 7; /* Writable + executable must be rejected. */
+    if (process_create_elf(&process, image, sizeof(image)) ||
+        process.address_space.root_physical != 0 ||
+        pmm_get_free_pages() != free_before)
+        goto cleanup;
+    program->flags = 5;
+
+    program->vaddr = 0x0000800000000000ULL; /* First non-user canonical address. */
+    header->entry = program->vaddr;
+    if (process_create_elf(&process, image, sizeof(image)) ||
+        process.address_space.root_physical != 0 ||
+        pmm_get_free_pages() != free_before)
+        goto cleanup;
+
+    /* The ELF parser must reject a truncated program-header table. */
+    if (process_create_elf(&process, image, sizeof(*header)) ||
+        process.address_space.root_physical != 0 ||
+        pmm_get_free_pages() != free_before)
+        goto cleanup;
+
+    ok = 1;
+
+cleanup:
+    if (process.address_space.root_physical != 0)
+        (void)process_destroy(&process);
+    if (ok)
+        serial_write("Static ELF load, malformed-image rejection, stack guard, process ownership, and teardown PASSED.\n");
+    else
+        serial_write("FAIL: ELF64 loader or process lifecycle test failed.\n");
+    return ok;
+}
+
+
+static int test_user_process_execution(void)
+{
+    static uint8_t image[0x1000 + 256];
+    static const char message[] = "ELF PROCESS OK\n";
+    test_elf64_header_t *header = (test_elf64_header_t *)(void *)image;
+    test_elf64_program_header_t *program =
+        (test_elf64_program_header_t *)(void *)(image + sizeof(*header));
+    process_t process = {0};
+    uint64_t free_before = pmm_get_free_pages();
+    size_t cursor = 0;
+
+    serial_write("\nStarting isolated ELF user-process execution test...\n");
+    for (size_t i = 0; i < sizeof(image); ++i)
+        image[i] = 0;
+
+    /* Emit: mov eax, SYS_PUTCHAR; mov edi, character; syscall. */
+    for (size_t i = 0; i < sizeof(message) - 1; ++i) {
+        image[0x1000 + cursor++] = 0xB8;
+        image[0x1000 + cursor++] = 0x01;
+        image[0x1000 + cursor++] = 0x00;
+        image[0x1000 + cursor++] = 0x00;
+        image[0x1000 + cursor++] = 0x00;
+        image[0x1000 + cursor++] = 0xBF;
+        image[0x1000 + cursor++] = (uint8_t)message[i];
+        image[0x1000 + cursor++] = 0x00;
+        image[0x1000 + cursor++] = 0x00;
+        image[0x1000 + cursor++] = 0x00;
+        image[0x1000 + cursor++] = 0x0F;
+        image[0x1000 + cursor++] = 0x05;
+    }
+
+    /* Keep the process in Ring 3 long enough to be preempted by the PIT. */
+    image[0x1000 + cursor++] = 0xB9; /* mov ecx, 50,000,000 */
+    image[0x1000 + cursor++] = 0x80;
+    image[0x1000 + cursor++] = 0xF0;
+    image[0x1000 + cursor++] = 0xFA;
+    image[0x1000 + cursor++] = 0x02;
+    image[0x1000 + cursor++] = 0xFF; /* dec ecx */
+    image[0x1000 + cursor++] = 0xC9;
+    image[0x1000 + cursor++] = 0x75; /* jnz -3 */
+    image[0x1000 + cursor++] = 0xFC;
+
+    /* SYS_EXIT; the scheduler must switch away and reap this process. */
+    image[0x1000 + cursor++] = 0xB8;
+    image[0x1000 + cursor++] = 0x00;
+    image[0x1000 + cursor++] = 0x00;
+    image[0x1000 + cursor++] = 0x00;
+    image[0x1000 + cursor++] = 0x00;
+    image[0x1000 + cursor++] = 0x0F;
+    image[0x1000 + cursor++] = 0x05;
+    image[0x1000 + cursor++] = 0xEB;
+    image[0x1000 + cursor++] = 0xFE;
+
+    header->ident[0] = 0x7f;
+    header->ident[1] = 'E';
+    header->ident[2] = 'L';
+    header->ident[3] = 'F';
+    header->ident[4] = 2;
+    header->ident[5] = 1;
+    header->ident[6] = 1;
+    header->type = 2;
+    header->machine = 62;
+    header->version = 1;
+    header->entry = 0x0000000000400000ULL;
+    header->phoff = sizeof(*header);
+    header->ehsize = sizeof(*header);
+    header->phentsize = sizeof(*program);
+    header->phnum = 1;
+
+    program->type = 1;
+    program->flags = 5;
+    program->offset = 0x1000;
+    program->vaddr = header->entry;
+    program->filesz = cursor;
+    program->memsz = VMM_PAGE_SIZE;
+    program->align = VMM_PAGE_SIZE;
+
+    if (!process_create_elf(&process, image, 0x1000 + cursor))
+        return 0;
+    if (task_create_process(&process) < 0) {
+        (void)process_destroy(&process);
+        return 0;
+    }
+
+    /* A process attached to a live task must not be destroyed or attached
+       to a second task. These checks protect ownership before execution. */
+    if (process_destroy(&process) || task_create_process(&process) >= 0) {
+        serial_write("FAIL: live process ownership checks failed.\n");
+        return 0;
+    }
+
+    while (process.state != PROCESS_TERMINATED)
+        __asm__ volatile ("sti; hlt" ::: "memory");
+    __asm__ volatile ("cli" ::: "memory");
+
+    if (process.address_space.root_physical != 0 ||
+        process.user_ticks == 0 || pmm_get_free_pages() != free_before) {
+        serial_write("FAIL: scheduled ELF process execution, preemption, or cleanup failed.\n");
+        return 0;
+    }
+
+    serial_write("Scheduled ELF user execution, Ring 3 preemption, syscall exit, and deferred cleanup PASSED.\n");
+    return 1;
+}
+
+static int test_user_process_fault_isolation(void)
+{
+    static uint8_t image[0x1000 + 32];
+    test_elf64_header_t *header = (test_elf64_header_t *)(void *)image;
+    test_elf64_program_header_t *program =
+        (test_elf64_program_header_t *)(void *)(image + sizeof(*header));
+    process_t process = {0};
+    uint64_t free_before = pmm_get_free_pages();
+    size_t cursor = 0;
+
+    serial_write("\nStarting Ring 3 fault-isolation test...\n");
+    for (size_t i = 0; i < sizeof(image); ++i)
+        image[i] = 0;
+
+    /* movabs rax, 0x0000600000000000; mov byte [rax], 0xAA.
+       The user-mode store must raise #PF (user, write, not-present). */
+    image[0x1000 + cursor++] = 0x48;
+    image[0x1000 + cursor++] = 0xB8;
+    {
+        const uint64_t bad_address = 0x0000600000000000ULL;
+        for (size_t i = 0; i < sizeof(bad_address); ++i)
+            image[0x1000 + cursor++] = (uint8_t)(bad_address >> (i * 8));
+    }
+    image[0x1000 + cursor++] = 0xC6;
+    image[0x1000 + cursor++] = 0x00;
+    image[0x1000 + cursor++] = 0xAA;
+    image[0x1000 + cursor++] = 0xEB;
+    image[0x1000 + cursor++] = 0xFE;
+
+    header->ident[0] = 0x7f;
+    header->ident[1] = 'E';
+    header->ident[2] = 'L';
+    header->ident[3] = 'F';
+    header->ident[4] = 2;
+    header->ident[5] = 1;
+    header->ident[6] = 1;
+    header->type = 2;
+    header->machine = 62;
+    header->version = 1;
+    header->entry = 0x0000000000400000ULL;
+    header->phoff = sizeof(*header);
+    header->ehsize = sizeof(*header);
+    header->phentsize = sizeof(*program);
+    header->phnum = 1;
+
+    program->type = 1;
+    program->flags = 5;
+    program->offset = 0x1000;
+    program->vaddr = header->entry;
+    program->filesz = cursor;
+    program->memsz = VMM_PAGE_SIZE;
+    program->align = VMM_PAGE_SIZE;
+
+    if (!process_create_elf(&process, image, 0x1000 + cursor))
+        return 0;
+    if (task_create_process(&process) < 0) {
+        (void)process_destroy(&process);
+        return 0;
+    }
+
+    while (process.state != PROCESS_TERMINATED)
+        __asm__ volatile ("sti; hlt" ::: "memory");
+    __asm__ volatile ("cli" ::: "memory");
+
+    if (process.address_space.root_physical != 0 ||
+        scheduler_get_current_id() != 0 ||
+        pmm_get_free_pages() != free_before) {
+        serial_write("FAIL: Ring 3 fault isolation or deferred cleanup failed.\n");
+        return 0;
+    }
+
+    serial_write("Ring 3 page-fault isolation, kernel continuation, and deferred process cleanup PASSED.\n");
+    return 1;
+}
+
+static int test_user_filesystem_syscalls(void)
+{
+    enum {
+        TEST_CODE_BASE = 0x00400000ULL,
+        TEST_DATA_BASE = 0x00401000ULL,
+        TEST_PATH_OFFSET = 0x000,
+        TEST_WRITE_OFFSET = 0x100,
+        TEST_READ_OFFSET = 0x200,
+        TEST_LIST_OFFSET = 0x300
+    };
+    static uint8_t image[0x2001];
+    static const uint8_t payload[] = "Mafia user filesystem syscall integration passed.";
+    static const char path[] = "/B5INT.TXT";
+    test_elf64_header_t *header = (test_elf64_header_t *)(void *)image;
+    test_elf64_program_header_t *program =
+        (test_elf64_program_header_t *)(void *)(image + sizeof(*header));
+    process_t process = {0};
+    vmm_address_space_t kernel_space = {0};
+    uint64_t free_before = pmm_get_free_pages();
+    uint64_t data_physical = 0;
+    uint8_t *data_page;
+    uint64_t result;
+    int switched = 0;
+    int file_created = 0;
+    int ok = 0;
+
+    serial_write("\nUser-process to filesystem syscall integration test\n");
+    for (size_t i = 0; i < sizeof(image); ++i)
+        image[i] = 0;
+
+    header->ident[0] = 0x7f;
+    header->ident[1] = 'E';
+    header->ident[2] = 'L';
+    header->ident[3] = 'F';
+    header->ident[4] = 2;
+    header->ident[5] = 1;
+    header->ident[6] = 1;
+    header->type = 2;
+    header->machine = 62;
+    header->version = 1;
+    header->entry = TEST_CODE_BASE;
+    header->phoff = sizeof(*header);
+    header->ehsize = sizeof(*header);
+    header->phentsize = sizeof(*program);
+    header->phnum = 2;
+
+    /* Executable, read-only code page. The test invokes dispatch directly
+       while this process address space is active; it does not execute code. */
+    program[0].type = 1;
+    program[0].flags = 5;
+    program[0].offset = 0x1000;
+    program[0].vaddr = TEST_CODE_BASE;
+    program[0].filesz = 1;
+    program[0].memsz = VMM_PAGE_SIZE;
+    program[0].align = VMM_PAGE_SIZE;
+    image[0x1000] = 0xC3;
+
+    /* Separate writable user page for syscall paths and I/O buffers. */
+    program[1].type = 1;
+    program[1].flags = 6;
+    program[1].offset = 0x2000;
+    program[1].vaddr = TEST_DATA_BASE;
+    program[1].filesz = 0;
+    program[1].memsz = VMM_PAGE_SIZE;
+    program[1].align = VMM_PAGE_SIZE;
+
+    if (!process_create_elf(&process, image, sizeof(image)))
+        goto cleanup;
+    if (!vmm_translate_in(&process.address_space, TEST_DATA_BASE,
+                          &data_physical))
+        goto cleanup;
+    data_page = (uint8_t *)pmm_phys_to_virt(
+        data_physical & ~(VMM_PAGE_SIZE - 1ULL));
+    if (data_page == NULL)
+        goto cleanup;
+
+    for (size_t i = 0; i < sizeof(path); ++i)
+        data_page[TEST_PATH_OFFSET + i] = (uint8_t)path[i];
+    data_page[0x80] = '/';
+    data_page[0x81] = '\0';
+    for (size_t i = 0; i < sizeof(payload); ++i)
+        data_page[TEST_WRITE_OFFSET + i] = payload[i];
+
+    kernel_space.root_physical = vmm_get_kernel_root_physical();
+    if (kernel_space.root_physical == 0 ||
+        !vmm_address_space_switch(&process.address_space))
+        goto cleanup;
+    switched = 1;
+
+    /* The chosen test filename may remain from an earlier QEMU run. */
+    if (vfs_exists(path) && !vfs_remove(path))
+        goto cleanup;
+
+    result = syscall_dispatch(MAFIA_SYS_FS_CREATE,
+                              TEST_DATA_BASE + TEST_PATH_OFFSET, 0, 0, 0, 0);
+    if (result != 0)
+        goto cleanup;
+    file_created = 1;
+
+    result = syscall_dispatch(MAFIA_SYS_FS_WRITE,
+                              TEST_DATA_BASE + TEST_PATH_OFFSET,
+                              TEST_DATA_BASE + TEST_WRITE_OFFSET,
+                              sizeof(payload), 0, 0);
+    if (result != sizeof(payload))
+        goto cleanup;
+
+    result = syscall_dispatch(MAFIA_SYS_FS_READ,
+                              TEST_DATA_BASE + TEST_PATH_OFFSET,
+                              TEST_DATA_BASE + TEST_READ_OFFSET,
+                              sizeof(payload), 0, 0);
+    if (result != sizeof(payload))
+        goto cleanup;
+    for (size_t i = 0; i < sizeof(payload); ++i)
+        if (data_page[TEST_READ_OFFSET + i] != payload[i])
+            goto cleanup;
+
+    result = syscall_dispatch(MAFIA_SYS_FS_LIST,
+                              TEST_DATA_BASE + 0x80,
+                              TEST_DATA_BASE + TEST_LIST_OFFSET,
+                              512, 0, 0);
+    if (result == (uint64_t)-1 || result == 0 || result > 512)
+        goto cleanup;
+    {
+        static const char listed_name[] = "B5INT.TXT";
+        int found = 0;
+        for (uint64_t i = 0; i + sizeof(listed_name) - 1 <= result; ++i) {
+            size_t j;
+            for (j = 0; j < sizeof(listed_name) - 1; ++j)
+                if (data_page[TEST_LIST_OFFSET + i + j] !=
+                    (uint8_t)listed_name[j])
+                    break;
+            if (j == sizeof(listed_name) - 1) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found)
+            goto cleanup;
+    }
+
+    result = syscall_dispatch(MAFIA_SYS_FS_EXISTS,
+                              TEST_DATA_BASE + TEST_PATH_OFFSET, 0, 0, 0, 0);
+    if (result != 1)
+        goto cleanup;
+
+    /* Invalid/unmapped user buffers must be rejected before dereferencing. */
+    result = syscall_dispatch(MAFIA_SYS_FS_READ,
+                              TEST_DATA_BASE + TEST_PATH_OFFSET,
+                              TEST_DATA_BASE + VMM_PAGE_SIZE,
+                              sizeof(payload), 0, 0);
+    if (result != (uint64_t)-1)
+        goto cleanup;
+    /* A mapped but read-only code page must also be rejected as a destination. */
+    result = syscall_dispatch(MAFIA_SYS_FS_READ,
+                              TEST_DATA_BASE + TEST_PATH_OFFSET,
+                              TEST_CODE_BASE,
+                              sizeof(payload), 0, 0);
+    if (result != (uint64_t)-1)
+        goto cleanup;
+    /* Invalid user path pointers must fail without a kernel page fault. */
+    result = syscall_dispatch(MAFIA_SYS_FS_EXISTS,
+                              TEST_DATA_BASE + VMM_PAGE_SIZE,
+                              0, 0, 0, 0);
+    if (result != 0)
+        goto cleanup;
+
+    /* Invalid syscall numbers and malformed ranges must fail safely. */
+    result = syscall_dispatch(UINT64_MAX, 0, 0, 0, 0, 0);
+    if (result != (uint64_t)-1)
+        goto cleanup;
+    result = syscall_dispatch(MAFIA_SYS_FS_WRITE,
+                              TEST_DATA_BASE + TEST_PATH_OFFSET,
+                              UINT64_MAX - 3ULL, 16, 0, 0);
+    if (result != (uint64_t)-1)
+        goto cleanup;
+    result = syscall_dispatch(MAFIA_SYS_FS_READ,
+                              TEST_DATA_BASE + TEST_PATH_OFFSET,
+                              TEST_DATA_BASE + VMM_PAGE_SIZE - 8,
+                              16, 0, 0);
+    if (result != (uint64_t)-1)
+        goto cleanup;
+    result = syscall_dispatch(MAFIA_SYS_FS_WRITE,
+                              TEST_DATA_BASE + TEST_PATH_OFFSET,
+                              TEST_DATA_BASE + TEST_WRITE_OFFSET,
+                              MAFIA_SYSCALL_MAX_IO + 1ULL, 0, 0);
+    if (result != (uint64_t)-1)
+        goto cleanup;
+
+    /* A path without a terminator inside the ABI limit must be rejected. */
+    for (size_t i = 0; i < MAFIA_SYSCALL_MAX_PATH; ++i)
+        data_page[TEST_PATH_OFFSET + i] = 'A';
+    result = syscall_dispatch(MAFIA_SYS_FS_EXISTS,
+                              TEST_DATA_BASE + TEST_PATH_OFFSET,
+                              0, 0, 0, 0);
+    if (result != 0)
+        goto cleanup;
+    for (size_t i = 0; i < sizeof(path); ++i)
+        data_page[TEST_PATH_OFFSET + i] = (uint8_t)path[i];
+
+    result = syscall_dispatch(MAFIA_SYS_FS_REMOVE,
+                              TEST_DATA_BASE + TEST_PATH_OFFSET, 0, 0, 0, 0);
+    if (result != 0)
+        goto cleanup;
+    file_created = 0;
+    result = syscall_dispatch(MAFIA_SYS_FS_EXISTS,
+                              TEST_DATA_BASE + TEST_PATH_OFFSET, 0, 0, 0, 0);
+    if (result != 0)
+        goto cleanup;
+
+    ok = 1;
+
+cleanup:
+    if (switched && !vmm_address_space_switch(&kernel_space))
+        kernel_halt();
+    if (file_created && vfs_exists(path) && !vfs_remove(path))
+        ok = 0;
+    if (process.address_space.root_physical != 0 &&
+        !process_destroy(&process))
+        ok = 0;
+    if (pmm_get_free_pages() != free_before)
+        ok = 0;
+
+    if (ok)
+        serial_write("User filesystem syscalls, invalid arguments, user-buffer validation, FAT16 I/O, listing, and removal PASSED.\n");
+    else
+        serial_write("FAIL: user-process filesystem syscall integration failed.\n");
+    return ok;
+}
+
 static int test_kheap(void)
 {
     uint64_t before = pmm_get_free_pages();
@@ -757,13 +1418,31 @@ void _start(void)
 
     serial_write("Limine base revision validated.\n");
 
-    if (!boot_info_init())
+    if (!limine_adapter_init())
     {
         serial_write("ERROR: Boot information initialization failed.\n");
         kernel_halt();
     }
 
     serial_write("Boot information initialized successfully.\n");
+    if (console_init()) {
+        console_write("Mafia kernel console\nKernel console online\n\n");
+        serial_write("Framebuffer text console initialized.\n");
+    } else {
+        serial_write("Framebuffer text console unavailable; serial fallback active.\n");
+    }
+    if (boot_info_framebuffer() != NULL) {
+        const boot_framebuffer_info_t *fb = boot_info_framebuffer();
+        serial_write("Framebuffer: ");
+        serial_write_hex(fb->width);
+        serial_write(" x ");
+        serial_write_hex(fb->height);
+        serial_write(" @ ");
+        serial_write_hex(fb->bpp);
+        serial_write(" bpp\n");
+    } else {
+        serial_write("Framebuffer unavailable; serial output remains active.\n");
+    }
     serial_write("Copied memory regions: ");
     serial_write_hex(boot_info_memory_region_count());
     serial_write("\nKernel physical end: ");
@@ -785,7 +1464,8 @@ void _start(void)
         kernel_halt();
     }
     serial_write("VMM initialized; active Limine page tables retained.\n");
-    if (!test_vmm()) kernel_halt();
+    if (!test_vmm() || !test_vmm_address_spaces() ||
+        !test_elf_process_lifecycle()) kernel_halt();
 
     serial_write("\nInitializing kernel heap...\n");
     if (!kheap_init())
@@ -872,6 +1552,12 @@ void _start(void)
     }
     serial_write("Ring 3 syscall test PASSED.\n");
 
+    if (!test_user_process_execution())
+        kernel_halt();
+
+    if (!test_user_process_fault_isolation())
+        kernel_halt();
+
     serial_write("\nInitializing primary-master ATA PIO driver...\n");
     if (!ata_init()) {
         serial_write("ATA PIO initialization failed: no supported LBA device.\n");
@@ -891,18 +1577,25 @@ void _start(void)
         serial_write("VFS/FAT16 filesystem test FAILED.\n");
         kernel_halt();
     }
-    serial_write("FAT16 volume mounted; NOBLE.TXT create/write/read test PASSED.\n");
+    serial_write("FAT16 malformed-BPB and corrupt-chain rejection PASSED.\n");
+    if (!test_user_filesystem_syscalls())
+        kernel_halt();
+    serial_write("FAT16 nested-directory, multi-cluster read/write, listing, removal, and path validation tests PASSED.\n");
     serial_write("VFS/FAT16 filesystem test PASSED.\n");
     serial_write("Keyboard input is enabled; press keys to queue scancodes.\n");
 
-    serial_write("\nMafia 0.1.0\n");
+    serial_write("\nMafia kernel entry reached.\n");
     serial_write("Kernel entry reached.\n");
     for (;;) {
         char key;
         if (keyboard_read_char(&key)) {
-            serial_write("Keyboard: ");
-            serial_write_char(key);
-            serial_write("\n");
+            if (key == '\n') {
+                serial_write("\n");
+            } else {
+                serial_write("Keyboard: ");
+                serial_write_char(key);
+                serial_write("\n");
+            }
         }
         __asm__ volatile ("sti; hlt" ::: "memory");
     }

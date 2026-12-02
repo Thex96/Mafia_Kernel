@@ -1,0 +1,23 @@
+#ifndef MAFIA_SYSCALL_NUMBERS_H
+#define MAFIA_SYSCALL_NUMBERS_H
+
+/* Stable user-visible Mafia syscall numbers and limits. */
+#define MAFIA_SYS_EXIT       0ULL
+#define MAFIA_SYS_PUTCHAR    1ULL
+#define MAFIA_SYS_WRITE      2ULL
+#define MAFIA_SYS_READ_CHAR  3ULL
+#define MAFIA_SYS_GET_TICKS  4ULL
+#define MAFIA_SYS_CLEAR      5ULL
+#define MAFIA_SYS_FS_CREATE  6ULL
+#define MAFIA_SYS_FS_MKDIR   7ULL
+#define MAFIA_SYS_FS_READ    8ULL
+#define MAFIA_SYS_FS_WRITE   9ULL
+#define MAFIA_SYS_FS_LIST    10ULL
+#define MAFIA_SYS_FS_REMOVE  11ULL
+#define MAFIA_SYS_FS_EXISTS  12ULL
+
+#define MAFIA_SYSCALL_MAX_WRITE 4096ULL
+#define MAFIA_SYSCALL_MAX_PATH  256ULL
+#define MAFIA_SYSCALL_MAX_IO    4096ULL
+
+#endif

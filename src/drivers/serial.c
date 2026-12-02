@@ -1,4 +1,5 @@
 #include <serial.h>
+#include <console.h>
 
 #define COM1 0x3F8
 
@@ -37,6 +38,8 @@ void serial_init(void)
 
 void serial_write_char(char c)
 {
+    /* Mirror kernel diagnostics to the framebuffer when it is available. */
+    console_write_char(c);
     while ((inb(COM1 + 5) & 0x20) == 0)
     {
         __asm__ volatile ("pause");

@@ -2,6 +2,11 @@
 #include <stddef.h>
 #include <syscall.h>
 #include <serial.h>
+#include <console.h>
+#include <keyboard.h>
+#include <pit.h>
+#include <vmm.h>
+#include <vfs.h>
 
 #define IA32_EFER          0xC0000080U
 #define IA32_STAR          0xC0000081U
@@ -88,14 +93,109 @@ int syscall_init(void)
     return 1;
 }
 
-uint64_t syscall_dispatch(uint64_t number, uint64_t argument)
+/*
+ * The syscall entry path runs on the current task's private kernel stack.
+ * On this uniprocessor kernel, interrupts remain masked until SYSRET, so the
+ * per-CPU GS scratch area can safely point at the selected task's stack top.
+ */
+int syscall_set_kernel_stack(uint64_t stack_top)
 {
+    if (stack_top == 0 || (stack_top & 0xFULL) != 0)
+        return 0;
+
+    syscall_cpu_data.kernel_rsp = stack_top;
+    return 1;
+}
+
+static void output_character(char character)
+{
+    if (character == '\n')
+        serial_write_char('\r');
+    serial_write_char(character);
+}
+
+static int copy_user_path(uint64_t user_address, char path[MAFIA_SYSCALL_MAX_PATH])
+{
+    if (user_address == 0) return 0;
+    for (uint64_t i=0;i<MAFIA_SYSCALL_MAX_PATH;i++) {
+        uint64_t address=user_address+i;
+        if (address<user_address || !vmm_user_range_accessible(address,1,0)) return 0;
+        path[i]=*(const char *)(uintptr_t)address;
+        if (path[i]=='\0') return i!=0;
+    }
+    path[MAFIA_SYSCALL_MAX_PATH-1]='\0';
+    return 0;
+}
+
+uint64_t syscall_dispatch(uint64_t number, uint64_t arg1, uint64_t arg2,
+                          uint64_t arg3, uint64_t arg4, uint64_t arg5)
+{
+    (void)arg3;
+    (void)arg4;
+    (void)arg5;
     switch (number) {
         case MAFIA_SYS_EXIT:
             return SYSCALL_EXIT_MAGIC;
         case MAFIA_SYS_PUTCHAR:
-            serial_write_char((char)(argument & 0xFF));
+            output_character((char)(arg1 & 0xFF));
             return 0;
+        case MAFIA_SYS_WRITE: {
+            const char *user_text = (const char *)(uintptr_t)arg1;
+            uint64_t length = arg2;
+            if (length > MAFIA_SYSCALL_MAX_WRITE ||
+                (length != 0 && !vmm_user_range_accessible(arg1, length, 0)))
+                return (uint64_t)-1;
+            for (uint64_t i = 0; i < length; ++i)
+                output_character(user_text[i]);
+            return length;
+        }
+        case MAFIA_SYS_READ_CHAR: {
+            char character;
+            if (!keyboard_read_char(&character))
+                return 0;
+            return (uint64_t)(uint8_t)character;
+        }
+        case MAFIA_SYS_GET_TICKS:
+            return pit_get_ticks();
+        case MAFIA_SYS_CLEAR:
+            console_clear();
+            return 0;
+        case MAFIA_SYS_FS_CREATE: {
+            char path[MAFIA_SYSCALL_MAX_PATH];
+            return copy_user_path(arg1,path) && vfs_create(path) ? 0 : (uint64_t)-1;
+        }
+        case MAFIA_SYS_FS_MKDIR: {
+            char path[MAFIA_SYSCALL_MAX_PATH];
+            return copy_user_path(arg1,path) && vfs_mkdir(path) ? 0 : (uint64_t)-1;
+        }
+        case MAFIA_SYS_FS_READ: {
+            char path[MAFIA_SYSCALL_MAX_PATH]; uint32_t bytes=0;
+            if (!copy_user_path(arg1,path) || arg3==0 || arg3>MAFIA_SYSCALL_MAX_IO ||
+                !vmm_user_range_accessible(arg2,arg3,1)) return (uint64_t)-1;
+            if (!vfs_read(path,(void *)(uintptr_t)arg2,(uint32_t)arg3,&bytes)) return (uint64_t)-1;
+            return bytes;
+        }
+        case MAFIA_SYS_FS_WRITE: {
+            char path[MAFIA_SYSCALL_MAX_PATH];
+            if (!copy_user_path(arg1,path) || arg3>MAFIA_SYSCALL_MAX_IO ||
+                (arg3 && !vmm_user_range_accessible(arg2,arg3,0))) return (uint64_t)-1;
+            return vfs_write(path,(const void *)(uintptr_t)arg2,(uint32_t)arg3) ? arg3 : (uint64_t)-1;
+        }
+        case MAFIA_SYS_FS_LIST: {
+            char path[MAFIA_SYSCALL_MAX_PATH]; uint32_t bytes=0;
+            if (!copy_user_path(arg1,path) || arg3==0 || arg3>MAFIA_SYSCALL_MAX_IO ||
+                !vmm_user_range_accessible(arg2,arg3,1)) return (uint64_t)-1;
+            if (!vfs_list(path,(char *)(uintptr_t)arg2,(uint32_t)arg3,&bytes)) return (uint64_t)-1;
+            return bytes;
+        }
+        case MAFIA_SYS_FS_REMOVE: {
+            char path[MAFIA_SYSCALL_MAX_PATH];
+            return copy_user_path(arg1,path) && vfs_remove(path) ? 0 : (uint64_t)-1;
+        }
+        case MAFIA_SYS_FS_EXISTS: {
+            char path[MAFIA_SYSCALL_MAX_PATH];
+            return copy_user_path(arg1,path) && vfs_exists(path) ? 1 : 0;
+        }
         default:
             return (uint64_t)-1;
     }

@@ -63,20 +63,96 @@ int idt_init(void)
     return 1;
 }
 
+static const char *exception_name(uint64_t vector)
+{
+    static const char *const names[32] = {
+        "Divide Error", "Debug", "Non-Maskable Interrupt", "Breakpoint",
+        "Overflow", "Bound Range Exceeded", "Invalid Opcode", "Device Not Available",
+        "Double Fault", "Coprocessor Segment Overrun", "Invalid TSS", "Segment Not Present",
+        "Stack-Segment Fault", "General Protection Fault", "Page Fault", "Reserved",
+        "x87 Floating-Point Exception", "Alignment Check", "Machine Check", "SIMD Floating-Point Exception",
+        "Virtualization Exception", "Control Protection Exception", "Reserved", "Reserved",
+        "Reserved", "Reserved", "Reserved", "Reserved",
+        "Hypervisor Injection Exception", "VMM Communication Exception", "Security Exception", "Reserved"
+    };
+
+    return vector < 32 ? names[vector] : "Unknown Exception";
+}
+
 static void fatal_exception(const interrupt_frame_t *frame)
 {
-    serial_write("\nFATAL CPU EXCEPTION\nVector: ");
+    /* A panic path must not be interrupted while it is reporting the fault. */
+    __asm__ volatile ("cli" ::: "memory");
+
+    serial_write("\n========== KERNEL PANIC ==========\n");
+    serial_write("CPU exception: ");
+    serial_write(exception_name(frame->vector));
+    serial_write("\nVector: ");
     serial_write_hex(frame->vector);
     serial_write("\nError code: ");
     serial_write_hex(frame->error_code);
+
+    if (frame->vector == 14) {
+        uint64_t fault_address;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(fault_address));
+        serial_write("\nPage-fault address (CR2): ");
+        serial_write_hex(fault_address);
+        serial_write("\nPage-fault cause: ");
+        serial_write((frame->error_code & 1ULL) ? "protection violation" : "not-present page");
+        serial_write((frame->error_code & 2ULL) ? ", write" : ", read");
+        serial_write((frame->error_code & 4ULL) ? ", user mode" : ", supervisor mode");
+        if (frame->error_code & (1ULL << 3)) serial_write(", reserved-bit violation");
+        if (frame->error_code & (1ULL << 4)) serial_write(", instruction fetch");
+        if (frame->error_code & (1ULL << 5)) serial_write(", protection key");
+        if (frame->error_code & (1ULL << 6)) serial_write(", shadow stack");
+        if (frame->error_code & (1ULL << 15)) serial_write(", SGX violation");
+    }
+
     serial_write("\nRIP: ");
     serial_write_hex(frame->rip);
     serial_write("\nCS: ");
     serial_write_hex(frame->cs);
     serial_write("\nRFLAGS: ");
     serial_write_hex(frame->rflags);
-    serial_write("\n");
-    __asm__ volatile ("cli");
+    serial_write("\nRAX: ");
+    serial_write_hex(frame->rax);
+    serial_write("\nRBX: ");
+    serial_write_hex(frame->rbx);
+    serial_write("\nRCX: ");
+    serial_write_hex(frame->rcx);
+    serial_write("\nRDX: ");
+    serial_write_hex(frame->rdx);
+    serial_write("\nRSI: ");
+    serial_write_hex(frame->rsi);
+    serial_write("\nRDI: ");
+    serial_write_hex(frame->rdi);
+    serial_write("\nRBP: ");
+    serial_write_hex(frame->rbp);
+    serial_write("\nR8: ");
+    serial_write_hex(frame->r8);
+    serial_write("\nR9: ");
+    serial_write_hex(frame->r9);
+    serial_write("\nR10: ");
+    serial_write_hex(frame->r10);
+    serial_write("\nR11: ");
+    serial_write_hex(frame->r11);
+    serial_write("\nR12: ");
+    serial_write_hex(frame->r12);
+    serial_write("\nR13: ");
+    serial_write_hex(frame->r13);
+    serial_write("\nR14: ");
+    serial_write_hex(frame->r14);
+    serial_write("\nR15: ");
+    serial_write_hex(frame->r15);
+
+    if ((frame->cs & 3ULL) == 3ULL) {
+        serial_write("\nUser RSP: ");
+        serial_write_hex(frame->rsp);
+        serial_write("\nUser SS: ");
+        serial_write_hex(frame->ss);
+    }
+
+    serial_write("\nSystem halted.\n");
     for (;;)
         __asm__ volatile ("hlt");
 }
@@ -84,13 +160,31 @@ static void fatal_exception(const interrupt_frame_t *frame)
 interrupt_frame_t *interrupt_dispatch(interrupt_frame_t *frame)
 {
     if (frame == NULL) {
-        serial_write("FATAL: null interrupt frame.\\n");
+        serial_write("FATAL: null interrupt frame.\n");
         __asm__ volatile ("cli");
         for (;;) __asm__ volatile ("hlt");
     }
 
-    if (frame->vector < 32)
+    if (frame->vector < 32) {
+        if ((frame->cs & 3ULL) == 3ULL) {
+            serial_write("\nUser-mode exception: terminating the faulting process.\nVector: ");
+            serial_write_hex(frame->vector);
+            serial_write("\nError code: ");
+            serial_write_hex(frame->error_code);
+            if (frame->vector == 14) {
+                uint64_t fault_address;
+                __asm__ volatile ("mov %%cr2, %0" : "=r"(fault_address));
+                serial_write("\nUser page-fault address (CR2): ");
+                serial_write_hex(fault_address);
+            }
+            serial_write("\n");
+            interrupt_frame_t *next = scheduler_on_user_exception(frame);
+            if (next != NULL)
+                return next;
+            serial_write("FATAL: could not isolate user-mode exception.\n");
+        }
         fatal_exception(frame);
+    }
 
     if (frame->vector >= 32 && frame->vector <= 47) {
         uint8_t irq = (uint8_t)(frame->vector - 32);
